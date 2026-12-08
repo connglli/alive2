@@ -6,6 +6,8 @@
 #include "ir/state.h"
 #include "smt/solver.h"
 #include "util/compiler.h"
+#include "util/config.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <charconv>
@@ -19,7 +21,9 @@ using namespace std;
 
 static constexpr unsigned var_type_bits = 3;
 static constexpr unsigned var_bw_bits = 11;
-static constexpr unsigned var_vector_elements = 16;
+static constexpr unsigned var_size_bits = 64;
+static constexpr unsigned var_elements_bits = 16;
+static_assert(IR::max_vector_elements == (1u << var_elements_bits) - 1);
 
 
 namespace IR {
@@ -47,7 +51,7 @@ expr Type::typeVar() const {
 }
 
 expr Type::sizeVar() const {
-  return var("bw", var_bw_bits);
+  return var("bw", var_bw_bits).zext(var_size_bits - var_bw_bits);
 }
 
 expr Type::scalarSize() const {
@@ -357,7 +361,7 @@ expr IntType::getTypeConstraints() const {
 }
 
 expr IntType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr IntType::operator==(const IntType &rhs) const {
@@ -569,7 +573,7 @@ bool FloatType::isNaNInt(const expr &e) const {
 }
 
 expr FloatType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 StateValue FloatType::getDummyValue(bool non_poison) const {
@@ -705,7 +709,7 @@ expr PtrType::getTypeConstraints() const {
 }
 
 expr PtrType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr PtrType::operator==(const PtrType &rhs) const {
@@ -807,19 +811,24 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
-  return defined ? expr::mkUInt(elements, var_vector_elements) :
-                   var("elements", var_vector_elements);
+  return defined ? expr::mkUInt(elements, var_elements_bits) :
+                   var("elements", var_elements_bits);
 }
 
 unsigned AggregateType::numPaddingsConst() const {
-  return is_padding.empty() ? 0 : countPaddings(is_padding.size() - 1);
+  return std::count(is_padding.begin(), is_padding.end(), true);
 }
 
-unsigned AggregateType::countPaddings(unsigned to_idx) const {
-  unsigned count = 0;
-  for (unsigned i = 0; i <= to_idx; ++i)
-    count += is_padding[i];
-  return count;
+unsigned AggregateType::paddedIndex(unsigned idx) const {
+  unsigned seen = 0;
+  for (unsigned i = 0; i < elements; ++i) {
+    if (is_padding[i])
+      continue;
+    if (seen == idx)
+      return i;
+    ++seen;
+  }
+  UNREACHABLE();
 }
 
 expr AggregateType::numElementsExcludingPadding() const {
@@ -938,7 +947,7 @@ expr AggregateType::getTypeConstraints() const {
 
 expr AggregateType::sizeVar() const {
   expr elems = numElements();
-  expr sz = expr::mkUInt(0, var_bw_bits);
+  expr sz = expr::mkUInt(0, var_size_bits);
 
   for (unsigned i = 0; i < elements; ++i) {
     sz = expr::mkIf(elems.ugt(i), sz + children[i]->sizeVar(), sz);
@@ -1110,9 +1119,12 @@ void ArrayType::print(ostream &os) const {
 }
 
 
-VectorType::VectorType(string &&name, unsigned elements, Type &elementTy)
-  : AggregateType(std::move(name), false) {
+VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
+                       bool scalable)
+  : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
+  if (scalable)
+    elements *= util::config::vscale_value;
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1199,8 +1211,13 @@ expr VectorType::enforceVectorType(
 }
 
 void VectorType::print(ostream &os) const {
-  if (elements)
-    os << '<' << elements << " x " << *children[0] << '>';
+  if (!elements)
+    return;
+  os << '<';
+  if (scalable)
+    os << "vscale:" << util::config::vscale_value << " x ";
+  os << (scalable ? elements / util::config::vscale_value : elements)
+     << " x " << *children[0] << '>';
 }
 
 

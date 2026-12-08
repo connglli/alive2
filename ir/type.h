@@ -18,6 +18,8 @@ namespace smt { class Model; }
 
 namespace IR {
 
+static constexpr unsigned max_vector_elements = 65535;
+
 class AggregateType;
 class FloatType;
 class IntType;
@@ -289,7 +291,8 @@ public:
                      bool fromInt = false) const;
   Type& getChild(unsigned index) const { return *children[index]; }
   bool isPadding(unsigned i) const { return is_padding[i]; }
-  unsigned countPaddings(unsigned to_idx) const;
+  // Maps an index that ignores paddings to the index in children.
+  unsigned paddedIndex(unsigned idx) const;
 
   unsigned bits() const override;
   unsigned np_bits(bool fromInt) const override;
@@ -335,9 +338,14 @@ public:
 
 
 class VectorType final : public AggregateType {
+  bool scalable = false;
+
 public:
   VectorType(std::string &&name) : AggregateType(std::move(name)) {}
-  VectorType(std::string &&name, unsigned elements, Type &elementTy);
+  VectorType(std::string &&name, unsigned elements, Type &elementTy,
+             bool scalable = false);
+
+  bool isScalable() const { return scalable; }
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;

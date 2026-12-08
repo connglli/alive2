@@ -3,6 +3,7 @@
 
 #include "llvm_optimizer.h"
 #include "llvm/CodeGen/CommandFlags.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"
@@ -12,7 +13,6 @@ using namespace std;
 
 static void init_llvm_targets() {
   static bool initialized = false;
-  static codegen::RegisterCodeGenFlags CFG;
   if (initialized)
     return;
 
@@ -29,7 +29,8 @@ string optimize_module(llvm::Module &M, string_view optArgs) {
   Triple ModuleTriple(M.getTargetTriple());
   unique_ptr<llvm::TargetMachine> TM;
   if (ModuleTriple.getArch()) {
-    auto ETM = codegen::createTargetMachineForTriple(ModuleTriple);
+    auto ETM = codegen::createTargetMachineForTriple(
+        M.getContext().getLibraryOptions(), ModuleTriple);
     if (auto E = ETM.takeError())
       return toString(std::move(E));
     TM = std::move(*ETM);
@@ -39,7 +40,7 @@ string optimize_module(llvm::Module &M, string_view optArgs) {
   FunctionAnalysisManager FAM;
   CGSCCAnalysisManager CGAM;
   ModuleAnalysisManager MAM;
-  PassBuilder PB(TM.get());
+  PassBuilder PB(M.getContext(), TM.get());
   ModulePassManager MPM;
 
   PB.registerModuleAnalyses(MAM);

@@ -47,7 +47,7 @@ class Alive2Test(TestFormat):
           (filename.endswith('.opt') or filename.endswith('.src.ll') or
            filename.endswith('.srctgt.ll') or filename.endswith('.c') or
            filename.endswith('.cpp') or filename.endswith('.opt.ll') or
-           filename.endswith('.ident.ll')):
+           filename.endswith('.ident.ll') or filename.endswith('.exec.ll')):
         yield lit.Test.Test(testSuite, path_in_suite + (filename,), localConfig)
 
 
@@ -60,6 +60,12 @@ class Alive2Test(TestFormat):
     if alive_tv_1 or alive_tv_2 or alive_tv_3:
       cmd = ['./alive-tv', '-smt-to=20000', '-always-verify']
       if not os.path.isfile('alive-tv'):
+        return lit.Test.UNSUPPORTED, ''
+
+    alive_exec = test.endswith('.exec.ll')
+    if alive_exec:
+      cmd = ['./alive-exec', '-smt-to=20000']
+      if not os.path.isfile('alive-exec'):
         return lit.Test.UNSUPPORTED, ''
 
     opt_tv = test.endswith('.opt.ll')
@@ -78,7 +84,7 @@ class Alive2Test(TestFormat):
         return lit.Test.UNSUPPORTED, ''
 
     if not alive_tv_1 and not alive_tv_2 and not alive_tv_3 and \
-       not clang_tv and not opt_tv:
+       not clang_tv and not opt_tv and not alive_exec:
       cmd = ['./alive', '-smt-to:20000']
 
     input = readFile(test)
@@ -128,9 +134,10 @@ class Alive2Test(TestFormat):
       if output.find(chk.strip()) == -1:
         return lit.Test.FAIL, output
 
-    chk_not = self.regex_check_not.search(input)
-    if chk_not != None and output.find(chk_not.group(1).strip()) != -1:
-      return lit.Test.FAIL, output
+    chk_not = self.regex_check_not.findall(input)
+    for chk in chk_not:
+      if output.find(chk.strip()) != -1:
+        return lit.Test.FAIL, output
 
     if clang_tv and exitCode != 0:
       # clang tv should not exit with non-zero even if validation fails.
@@ -139,7 +146,7 @@ class Alive2Test(TestFormat):
 
     expect_err = self.regex_errs.search(input)
     if expect_err is None and xfail is None and len(chks) == 0 and \
-       chk_not is None:
+       len(chk_not) == 0:
       # If there's no other test, correctness of the transformation should be
       # checked.
       if exitCode == 0 and output.find(ok_string) != -1 and \

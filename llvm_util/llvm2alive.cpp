@@ -5,10 +5,12 @@
 #include "ir/x86_intrinsics.h"
 #include "llvm_util/known_fns.h"
 #include "llvm_util/utils.h"
+#include "util/config.h"
 #include "util/sort.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -565,7 +567,7 @@ public:
     auto *valty = &val->getType();
     for (auto idx : i.indices()) {
       auto *aty = valty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       valty = &aty->getChild(idx_with_paddings);
     }
@@ -584,7 +586,7 @@ public:
 
     for (auto idx : i.indices()) {
       auto *aty = ty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       ty = &aty->getChild(idx_with_paddings);
     }
@@ -604,7 +606,8 @@ public:
     }
 
     auto typesz = DL().getTypeAllocSize(i.getAllocatedType());
-    if (typesz.isScalable()) // TODO: scalable vectors not supported
+    // TODO: scalable alloca
+    if (typesz.isScalable())
       return error(i);
 
     auto size = make_intconst(typesz, 64);
@@ -640,7 +643,9 @@ public:
         auto ofs_ty = llvm::IntegerType::get(i.getContext(), 64);
 
         if (auto opvty = dyn_cast<llvm::VectorType>(opty)) {
-          assert(!isa<llvm::ScalableVectorType>(opvty));
+          // TODO: scalable splat struct indices
+          if (isa<llvm::ScalableVectorType>(opvty))
+            return error(i);
           vector<llvm::Constant *> offsets;
 
           for (unsigned i = 0; i < opvty->getElementCount().getKnownMinValue();
@@ -668,7 +673,8 @@ public:
         continue;
       }
 
-      gep->addIdx(I.getSequentialElementStride(DL()).getKnownMinValue(), *op);
+      auto stride = I.getSequentialElementStride(DL());
+      gep->addIdx(stride.getKnownMinValue(), *op, stride.isScalable());
     }
     return gep;
   }
@@ -843,7 +849,9 @@ public:
     case llvm::Intrinsic::scmp:
     case llvm::Intrinsic::clmul:
     case llvm::Intrinsic::pext:
-    case llvm::Intrinsic::pdep: {
+    case llvm::Intrinsic::pdep:
+    case llvm::Intrinsic::umulh:
+    case llvm::Intrinsic::smulh: {
       PARSE_BINOP();
       addNoundefAssumes(i, {a, b});
       BinOp::Op op;
@@ -872,6 +880,8 @@ public:
       case llvm::Intrinsic::clmul:    op = BinOp::Clmul; break;
       case llvm::Intrinsic::pext:     op = BinOp::PExt; break;
       case llvm::Intrinsic::pdep:     op = BinOp::PDep; break;
+      case llvm::Intrinsic::umulh:    op = BinOp::UMulH; break;
+      case llvm::Intrinsic::smulh:    op = BinOp::SMulH; break;
       default: UNREACHABLE();
       }
       ret = make_unique<BinOp>(*ty, value_name(i), *a, *b, op);
@@ -1013,9 +1023,9 @@ public:
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::copysign:                         op = FpBinOp::CopySign; break;
       case llvm::Intrinsic::minnum:
-      case llvm::Intrinsic::experimental_constrained_minnum:  op = FpBinOp::FMin; break;
+      case llvm::Intrinsic::experimental_constrained_minnum:  op = FpBinOp::FMinnum; break;
       case llvm::Intrinsic::maxnum:
-      case llvm::Intrinsic::experimental_constrained_maxnum:  op = FpBinOp::FMax; break;
+      case llvm::Intrinsic::experimental_constrained_maxnum:  op = FpBinOp::FMaxnum; break;
       case llvm::Intrinsic::minimum:
       case llvm::Intrinsic::experimental_constrained_minimum: op = FpBinOp::FMinimum; break;
       case llvm::Intrinsic::maximum:
@@ -1231,6 +1241,70 @@ public:
       addNoundefAssumes(i, {a, b});
       return make_unique<VaCopy>(*a, *b);
     }
+    case llvm::Intrinsic::vscale: {
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      auto vscale = make_unique<VScaleConst>(*ty);
+      auto *val = vscale.get();
+      alive_fn->addConstant(std::move(vscale));
+      ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
+      break;
+    }
+    case llvm::Intrinsic::vector_interleave2:
+    case llvm::Intrinsic::vector_interleave3:
+    case llvm::Intrinsic::vector_interleave4:
+    case llvm::Intrinsic::vector_interleave5:
+    case llvm::Intrinsic::vector_interleave6:
+    case llvm::Intrinsic::vector_interleave7:
+    case llvm::Intrinsic::vector_interleave8:
+    case llvm::Intrinsic::vector_deinterleave2:
+    case llvm::Intrinsic::vector_deinterleave3:
+    case llvm::Intrinsic::vector_deinterleave4:
+    case llvm::Intrinsic::vector_deinterleave5:
+    case llvm::Intrinsic::vector_deinterleave6:
+    case llvm::Intrinsic::vector_deinterleave7:
+    case llvm::Intrinsic::vector_deinterleave8: {
+      auto id = i.getIntrinsicID();
+      unsigned factor = llvm::getInterleaveIntrinsicFactor(id);
+      auto op = VectorInterleave::Interleave;
+      if (factor == 0) {
+        factor = llvm::getDeinterleaveIntrinsicFactor(id);
+        op = VectorInterleave::Deinterleave;
+      }
+      assert(factor >= 2);
+
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      vector<Value*> args;
+      for (auto &arg : i.args()) {
+        auto *a = get_operand(arg);
+        if (!a)
+          return error(i);
+        args.emplace_back(a);
+      }
+      for (unsigned idx = 0; idx < args.size(); ++idx) {
+        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
+          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
+      }
+      return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
+                                           factor, op);
+    }
+    case llvm::Intrinsic::vector_reverse: {
+      PARSE_UNOP();
+      ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
+                                       vector<unsigned>(), true);
+      break;
+    }
+    case llvm::Intrinsic::vector_splice_left:
+    case llvm::Intrinsic::vector_splice_right: {
+      PARSE_TRIOP();
+      auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
+                   ? VectorSplice::Left : VectorSplice::Right;
+      ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
+      break;
+    }
 
     // do nothing intrinsics
     case llvm::Intrinsic::dbg_declare:
@@ -1341,9 +1415,8 @@ public:
 
   RetTy visitShuffleVectorInst(llvm::ShuffleVectorInst &i) {
     PARSE_BINOP();
-    vector<unsigned> mask;
-    for (auto m : i.getShuffleMask())
-      mask.push_back(m);
+    auto sm = i.getShuffleMask();
+    vector<unsigned> mask(sm.begin(), sm.end());
     return
       make_unique<ShuffleVector>(*ty, value_name(i), *a, *b, std::move(mask));
   }
@@ -1574,6 +1647,12 @@ public:
                         Value **val, bool is_callsite) {
     bool precise = true;
     for (const llvm::Attribute &llvmattr : aset) {
+      // String attributes have no enum kind, so skip them. Every other kind
+      // must reach the switch, including the constant range ones (range and
+      // initializes).
+      if (llvmattr.isStringAttribute())
+        continue;
+
       switch (llvmattr.getKindAsEnum()) {
       case llvm::Attribute::InReg:
         attrs.set(ParamAttrs::InReg);
@@ -1591,7 +1670,7 @@ public:
         attrs.set(ParamAttrs::ByVal);
         auto ty = aset.getByValType();
         auto asz = DL().getTypeAllocSize(ty);
-        attrs.blockSize = max(attrs.blockSize, asz.getKnownMinValue());
+        attrs.blockSize = max(attrs.blockSize, asz.getFixedValue());
 
         attrs.set(ParamAttrs::Align);
         attrs.align = max(attrs.align, DL().getABITypeAlign(ty).value());

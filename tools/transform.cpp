@@ -90,11 +90,11 @@ static void print_single_varval(ostream &os, State &st, const Model &m,
   }
 }
 
-void tools::print_model_val(ostream &os, State &st, const Model &m,
-                            const Value *var, const Type &type,
-                            const StateValue &val, unsigned child) {
+static void print_model_val_impl(ostream &os, State &st, const Model &m,
+                                 const Value *var, const Type &type,
+                                 const StateValue &val, unsigned &next_child) {
   if (!type.isAggregateType()) {
-    print_single_varval(os, st, m, var, type, val, child);
+    print_single_varval(os, st, m, var, type, val, next_child++);
     return;
   }
 
@@ -103,10 +103,18 @@ void tools::print_model_val(ostream &os, State &st, const Model &m,
   for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
     if (i != 0)
       os << ", ";
-    tools::print_model_val(os, st, m, var, agg->getChild(i),
-                           agg->extract(val, i), child + i);
+    unsigned padding_child = 0;
+    print_model_val_impl(os, st, m, agg->isPadding(i) ? nullptr : var,
+                          agg->getChild(i), agg->extract(val, i),
+                          agg->isPadding(i) ? padding_child : next_child);
   }
   os << (type.isStructType() ? " }" : " >");
+}
+
+void tools::print_model_val(ostream &os, State &st, const Model &m,
+                            const Value *var, const Type &type,
+                            const StateValue &val, unsigned child) {
+  print_model_val_impl(os, st, m, var, type, val, child);
 }
 
 
@@ -363,14 +371,16 @@ static bool error(Errors &errs, State &src_state, State &tgt_state,
 
 
 static void instantiate_undef(const Input *in, map<expr, expr> &instances,
-                              const Type &ty, unsigned child) {
+                              const Type &ty, unsigned &next_child) {
   if (auto agg = ty.getAsAggregateType()) {
     for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
       if (!agg->isPadding(i))
-        instantiate_undef(in, instances, agg->getChild(i), child + i);
+        instantiate_undef(in, instances, agg->getChild(i), next_child);
     }
     return;
   }
+
+  unsigned child = next_child++;
 
   // Bail out if it gets too big. It's unlikely we can solve it anyway.
   if (instances.size() >= 128 || hit_half_memory_limit())
@@ -450,8 +460,10 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
   map<expr, expr> instances({ { std::move(e), true } });
 
   for (auto &i : t.src.getInputs()) {
-    if (auto in = dynamic_cast<const Input*>(&i))
-      instantiate_undef(in, instances, i.getType(), 0);
+    if (auto in = dynamic_cast<const Input*>(&i)) {
+      unsigned next_child = 0;
+      instantiate_undef(in, instances, i.getType(), next_child);
+    }
   }
 
   expr insts(false);
@@ -1154,21 +1166,20 @@ static void calculateAndInitConstants(Transform &t) {
         has_fncall |= true;
         auto &attrs = call->getAttributes();
         if (!attrs.isAlloc()) {
-          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
-            if (inaccessiblememonly_fns.emplace(call->getName()).second)
+          auto count_fn = [&](bool indirect) {
+            if (inaccessiblememonly_fns.emplace(call->getMangledName(indirect))
+                  .second)
               ++num_inaccessiblememonly_fns;
+          };
+          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
+            count_fn(call->isIndirect());
           } else {
-            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible)) {
-              if (inaccessiblememonly_fns.emplace(call->getName()).second)
-                ++num_inaccessiblememonly_fns;
-            }
+            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible))
+              count_fn(call->isIndirect());
             has_write_fncall |= attrs.mem.canWriteSomething();
           }
-          // we do an indirect call if the fn is address taken
-          if (!call->isIndirect() &&
-              fn->getGlobalVar(string_view(call->getFnName()).substr(1)) &&
-              inaccessiblememonly_fns.emplace(call->getName()).second)
-            ++num_inaccessiblememonly_fns;
+          if (!call->isIndirect() && fn->getGlobalVar(call->getFnName()))
+            count_fn(true);
         }
         if (call->isIndirect()) {
           has_indirect_fncalls = true;
@@ -1528,7 +1539,6 @@ void TypingAssignments::operator++(void) {
     EnableSMTQueriesTMP tmp;
     s.block(r.getModel(), &sneg);
     r = s.check("typing");
-    assert(r.isSat() || r.isUnsat());
   }
 }
 
@@ -1685,7 +1695,7 @@ static void optimize_ptrcmp(Function &f) {
         return false;
 
       // ptr only in bounds if some idx is non-zero
-      for (auto &[sz, idx] : gep->getIdxs()) {
+      for (auto &[sz, idx, scalable] : gep->getIdxs()) {
         auto n = getInt(*idx);
         if (sz != 0 && n.value_or(0) != 0)
           return true;
@@ -1854,10 +1864,10 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
-        for (auto &[mul, v] : gep->getIdxs()) {
+        for (auto &[mul, v, scalable] : gep->getIdxs()) {
           if (mul == 0)
             continue;
-          if (auto n = getInt(*v))
+          if (auto n = getInt(*v); n && !scalable)
             const_offset += mul * (uint64_t)*n;
           else
             mul_bits = min(mul_bits, countr_zero(mul));
