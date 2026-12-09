@@ -22,6 +22,7 @@
 namespace IR {
 
 class Value;
+class Input;
 class JumpInstr;
 class BasicBlock;
 class Function;
@@ -247,6 +248,10 @@ private:
 
   VarArgsData var_args_data;
 
+  // Indexed by Input::getInitializesId(); entry 0 (and IDs belonging only to
+  // the other side of a transform) are nullptr.
+  std::vector<const Input*> initializes_inputs;
+
   const StateValue& returnValCached();
 
 public:
@@ -261,7 +266,7 @@ public:
   const StateValue& getAndAddUndefs(const Value &val);
   // If undef_ub is true, UB is also added when val was undef
   const StateValue& getAndAddPoisonUB(const Value &val, bool undef_ub = false,
-                                      bool ptr_compare = false);
+                                      bool ptr_compare = true);
   const StateValue& getMaybeUB(const Value &val, bool is_UB) {
     return is_UB ? getAndAddPoisonUB(val, true) : eval(val, false);
   }
@@ -327,6 +332,7 @@ public:
   void addNonDetVar(const smt::expr &var);
   void addFnQuantVar(const smt::expr &var);
   void addUndefVar(smt::expr &&var);
+  void addDomainUndefVars(const std::set<smt::expr> &vars);
   auto& getUndefVars() const { return undef_vars; }
   void resetUndefVars(bool quantify = false);
 
@@ -341,6 +347,7 @@ public:
   bool isImplied(const smt::expr &e, const smt::expr &domain);
 
   auto& getFn() const { return f; }
+  const auto& getInitializesInputs() const { return initializes_inputs; }
   auto& getMemory() const { return memory; }
   auto& getMemory() { return memory; }
   auto& getFpRoundingMode() const { return fp_rounding_mode; }

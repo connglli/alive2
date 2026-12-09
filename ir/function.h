@@ -171,6 +171,8 @@ public:
 
   void addAggregate(std::unique_ptr<AggregateValue> &&a);
 
+  static unsigned assignInitializesIds(Function &src, Function *tgt = nullptr);
+
   void addInput(std::unique_ptr<Value> &&c);
   void replaceInput(std::unique_ptr<Value> &&c, unsigned idx);
   Value &getInput(int idx) { return *inputs[idx]; }

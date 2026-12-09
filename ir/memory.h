@@ -180,8 +180,7 @@ class Memory {
   smt::expr non_local_block_liveness; // BV w/ 1 bit per bid (1 if live)
   smt::expr local_block_liveness;
 
-  // TODO: change from short idx to arg number
-  smt::expr has_stored_arg; // (short idx, short offset) -> bool
+  smt::expr has_stored_arg; // (init_arg_id, short offset) -> bool
 
   // record which pointers have been stored to non-local ptrs
   // bid -> offset*, is_set_incomplete
@@ -225,7 +224,7 @@ class Memory {
 
   smt::expr mkSubByteZExtStoreCond(const TypedByte &val,
                                    const TypedByte &val2) const;
-  void mkNonlocalValAxioms(const smt::expr &block) const;
+  void mkNonlocalValAxioms(const smt::expr &block, bool is_initial_mem) const;
 
   bool mayalias(const Pointer &p, bool local, unsigned bid,
                 const smt::expr &offset, const smt::expr &bytes, uint64_t align,
@@ -308,6 +307,7 @@ public:
   Memory dupNoRead() const;
 
   void mkAxioms(const Memory &other) const;
+  void mkInitialNonlocalValAxioms() const;
 
   static void resetGlobals();
   void syncWithSrc(const Memory &src);

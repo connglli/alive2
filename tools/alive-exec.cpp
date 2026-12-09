@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "cache/cache.h"
+#include "ir/globals.h"
 #include "llvm_util/llvm2alive.h"
 #include "llvm_util/utils.h"
 #include "smt/smt.h"
@@ -20,6 +21,7 @@
 #include "llvm/Support/Signals.h"
 #include "llvm/TargetParser/Triple.h"
 
+#include <bit>
 #include <fstream>
 #include <iostream>
 #include <utility>
@@ -84,6 +86,12 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
   };
 
   try {
+    unsigned num_init_inputs = Function::assignInitializesIds(*Func);
+    bits_for_init_arg = num_init_inputs ? bit_width(num_init_inputs) : 0;
+    has_initializes_attr = bits_for_init_arg > 0;
+    bits_for_ptrattrs = has_nocapture + has_noread + has_nowrite + has_ptr_arg +
+                        bits_for_init_arg;
+
     State state(*Func, true);
     sym_exec_init(state);
 
@@ -97,6 +105,10 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
 
     auto It = curr_bb->instrs().begin();
     Solver solver(true);
+    if (has_initializes_attr) {
+      state.getMemory().mkInitialNonlocalValAxioms();
+      solver.add(state.getAxioms()());
+    }
 
     if (!config::quiet)
       cout << "Executing " << curr_bb->getName() << '\n';

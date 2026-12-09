@@ -269,6 +269,12 @@ StateValue Input::mkInput(State &s, const Type &ty, unsigned &next_child) const 
     s.addUndefVar(std::move(var));
   }
 
+  if (has_initializes_attr && ty.isPtrType() && initializes_id) {
+    val = Pointer(s.getMemory(), std::move(val))
+            .setInitArg(initializes_id)
+            .release();
+  }
+
   auto state_val = attrs.encode(s, {std::move(val), expr(true)}, ty, true);
 
   bool never_poison = config::disable_poison_input || attrs.poisonImpliesUB();

@@ -17,7 +17,7 @@ class Memory;
 class Pointer {
   Memory &m;
 
-  // [0, padding, bid, offset, attributes (1 bit for each)] -- logical pointer
+  // [0, padding, bid, offset, attributes] -- logical pointer
   // [1, padding, address, attributes] -- physical pointer
   // The top bit of bid is 1 if the block is local, 0 otherwise.
   // A local memory block is a memory block that is
@@ -66,6 +66,7 @@ public:
   static unsigned bitsShortBid();
   static unsigned bitsShortOffset();
   static unsigned zeroBitsShortOffset();
+  static unsigned bitsInitArg();
   static bool hasLocalBit();
 
   smt::expr isLogical() const;
@@ -155,9 +156,11 @@ public:
   smt::expr isNoRead() const;
   smt::expr isNoWrite() const;
   smt::expr isBasedOnArg() const;
+  smt::expr getInitArg() const;
 
   Pointer setAttrs(const ParamAttrs &attr) const;
   Pointer setIsBasedOnArg() const;
+  Pointer setInitArg(unsigned id) const;
 
   smt::expr refined(const Pointer &other) const;
   smt::expr fninputRefined(const Pointer &other, std::set<smt::expr> &undef,
