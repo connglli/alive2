@@ -304,6 +304,20 @@ State::State(const Function &f, bool source)
     fp_denormal_mode(expr::mkVar("fp_denormal_mode", 2)),
     return_val(DisjointExpr(f.getType().getDummyValue(false))) {
   predecessor_data.reserve(f.getNumBBs());
+  if (has_initializes_attr) {
+    for (auto &v : f.getInputs()) {
+      auto *in = dynamic_cast<const Input*>(&v);
+      if (!in)
+        continue;
+      unsigned id = in->getInitializesId();
+      if (!id)
+        continue;
+      if (id >= initializes_inputs.size())
+        initializes_inputs.resize(id + 1, nullptr);
+      assert(initializes_inputs[id] == nullptr);
+      initializes_inputs[id] = in;
+    }
+  }
 }
 
 void State::resetGlobals() {
@@ -493,7 +507,8 @@ const StateValue& State::eval(const Value &val, bool quantify_nondet) {
   auto &[sval, _retdom, _ub, uvars] = values.at(&val);
 
   auto undef_itr = analysis.non_undef_vals.find(&val);
-  bool is_non_undef = undef_itr != analysis.non_undef_vals.end();
+  bool is_non_undef = undef_itr != analysis.non_undef_vals.end() &&
+                      undef_itr->second.isValid();
   bool is_non_poison = analysis.non_poison_vals.count(&val);
 
   auto simplify = [&](StateValue &sv0, bool use_new_slot) -> StateValue& {
@@ -609,9 +624,14 @@ State::getAndAddPoisonUB(const Value &val, bool undef_ub_too,
   if (undef_ub_too) {
     auto [I, inserted] = analysis.non_undef_vals.try_emplace(&val);
     if (inserted) {
-      I->second = strip_undef_and_add_ub(val, v, ptr_compare);
+      expr stripped = strip_undef_and_add_ub(val, v, ptr_compare);
+      if (this->undef_vars.empty() ||
+          intersect_set(stripped.vars(), this->undef_vars).empty())
+        I->second = stripped;
+      v = std::move(stripped);
+    } else if (I->second.isValid()) {
+      v = I->second;
     }
-    v = I->second;
   }
 
   if (!poison_already_added) {
@@ -669,8 +689,11 @@ StateValue State::freeze(const Type &ty, const StateValue &v) {
   expr nondet = expr::mkFreshVar("nondet", v.value);
   addQuantVar(nondet);
 
-  if (ty.isPtrType())
+  if (ty.isPtrType()) {
     memory.constrainFreezePointer({ memory, nondet });
+    if (has_initializes_attr)
+      nondet = Pointer(memory, std::move(nondet)).setInitArg(0).release();
+  }
 
   return { expr::mkIf(v.non_poison, v.value, nondet), true };
 }
@@ -1379,6 +1402,10 @@ void State::addFnQuantVar(const expr &var) {
 
 void State::addUndefVar(expr &&var) {
   undef_vars.emplace(std::move(var));
+}
+
+void State::addDomainUndefVars(const set<expr> &vars) {
+  domain.undef_vars.insert(vars.begin(), vars.end());
 }
 
 void State::resetUndefVars(bool quantify) {

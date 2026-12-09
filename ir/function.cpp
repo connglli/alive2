@@ -296,6 +296,40 @@ void Function::addAggregate(unique_ptr<AggregateValue> &&a) {
   aggregates.emplace_back(std::move(a));
 }
 
+unsigned Function::assignInitializesIds(Function &src, Function *tgt) {
+  auto is_init_input = [](Value *v) -> Input* {
+    auto *in = dynamic_cast<Input*>(v);
+    return in && in->getType().isPtrType() &&
+           !in->getAttributes().initializes.empty()
+      ? in : nullptr;
+  };
+
+  for (auto *fn : { &src, tgt }) {
+    if (!fn)
+      continue;
+    for (auto &v : fn->inputs) {
+      if (auto *in = dynamic_cast<Input*>(v.get()))
+        in->setInitializesId(0);
+    }
+  }
+
+  unsigned next_id = 0;
+  size_t n = src.inputs.size();
+  assert(!tgt || tgt->inputs.size() == n);
+  for (size_t i = 0; i < n; ++i) {
+    auto *src_in = is_init_input(src.inputs[i].get());
+    auto *tgt_in = tgt ? is_init_input(tgt->inputs[i].get()) : nullptr;
+    if (src_in || tgt_in) {
+      ++next_id;
+      if (src_in)
+        src_in->setInitializesId(next_id);
+      if (tgt_in)
+        tgt_in->setInitializesId(next_id);
+    }
+  }
+  return next_id;
+}
+
 void Function::addInput(unique_ptr<Value> &&i) {
   assert(dynamic_cast<Input *>(i.get()) ||
          dynamic_cast<ConstantInput*>(i.get()));

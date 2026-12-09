@@ -2761,10 +2761,10 @@ StateValue FnCall::toSMT(State &s) const {
     ptr = s.getFn().getGlobalVar(fnName);
 
   if (ptr) {
-    Pointer p(s.getMemory(), s.getAndAddPoisonUB(*ptr, true).value);
+    Pointer p(s.getMemory(), s.getWellDefinedPtr(*ptr));
     auto bid = p.getShortBid();
     inputs.emplace_back(expr(bid), true);
-    s.addUB(p.isDereferenceable(1, 1, false));
+    s.addUB(p.isDereferenceable(1, 1, false, true));
 
     Function::FnDecl decl;
     decl.output = &getType();
@@ -3566,8 +3566,12 @@ check_ret_attributes(State &s, StateValue &&sv, const StateValue &returned_arg,
   }
 
   auto newsv = check_return_value(s, std::move(sv), t, attrs, args);
-  if (returned_arg.isValid())
-    newsv.non_poison &= newsv.value == returned_arg.value;
+  if (returned_arg.isValid()) {
+    newsv.non_poison &= t.isPtrType()
+      ? Pointer(s.getMemory(), newsv.value) ==
+          Pointer(s.getMemory(), returned_arg.value)
+      : newsv.value == returned_arg.value;
+  }
   return newsv;
 }
 
@@ -3739,7 +3743,7 @@ StateValue Assume::toSMT(State &s) const {
     const auto &bytes = s.getAndAddPoisonUB(*args[1]).value;
     Pointer ptr(s.getMemory(), vptr);
     expr nonnull = kind == DereferenceableOrNull ? !ptr.isNull() : false;
-    s.addUB(nonnull || merge(ptr.isDereferenceable(bytes, 1, false)));
+    s.addUB(nonnull || merge(ptr.isDereferenceable(bytes, 1, false, true)));
     break;
   }
   case NonNull: {
@@ -4555,7 +4559,9 @@ StateValue Memset::toSMT(State &s) const {
     // can't be poison even if bytes=0 as address must be aligned regardless
     s.addGuardableUB(expr(sv_ptr.non_poison));
     // disallow undef ptrs
-    s.addGuardableUB((vbytes != 0).implies(sv_ptr.value == sv_ptr2.value));
+    s.addGuardableUB((vbytes != 0).implies(
+      Pointer(s.getMemory(), sv_ptr.value) ==
+        Pointer(s.getMemory(), sv_ptr2.value)));
     vptr = sv_ptr.value;
   }
   check_can_store(s, vptr);
@@ -4685,8 +4691,10 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_dst = s[*dst];
     auto &sv_dst2 = s[*dst];
-    s.addGuardableUB((vbytes != 0).implies(sv_dst.non_poison &&
-                                           sv_dst.value == sv_dst2.value));
+    s.addGuardableUB((vbytes != 0).implies(
+      sv_dst.non_poison &&
+      Pointer(s.getMemory(), sv_dst.value) ==
+        Pointer(s.getMemory(), sv_dst2.value)));
     vdst = sv_dst.value;
   }
 
@@ -4695,8 +4703,10 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_src = s[*src];
     auto &sv_src2 = s[*src];
-    s.addGuardableUB((vbytes != 0).implies(sv_src.non_poison &&
-                                           sv_src.value == sv_src2.value));
+    s.addGuardableUB((vbytes != 0).implies(
+      sv_src.non_poison &&
+      Pointer(s.getMemory(), sv_src.value) ==
+        Pointer(s.getMemory(), sv_src2.value)));
     vsrc = sv_src.value;
   }
 
@@ -4910,11 +4920,17 @@ void VaStart::print(ostream &os) const {
   os << "call void @llvm.va_start(" << *ptr << ')';
 }
 
+static expr get_varargs_ptr(State &s, const Value &v) {
+  auto &m = s.getMemory();
+  Pointer p(m, s.getWellDefinedPtr(v));
+  return Pointer::mkPointerFromNoAttrs(m, p.reprWithoutAttrs()).release();
+}
+
 StateValue VaStart::toSMT(State &s) const {
   s.addGuardableUB(expr(s.getFn().isVarArgs()));
 
   auto &data  = s.getVarArgsData();
-  auto &raw_p = s.getWellDefinedPtr(*ptr);
+  expr raw_p  = get_varargs_ptr(s, *ptr);
 
   expr zero     = expr::mkUInt(0, VARARG_BITS);
   expr num_args = expr::mkVar("num_va_args", VARARG_BITS);
@@ -4997,7 +5013,7 @@ static void ensure_varargs_ptr(D &data, State &s, const expr &arg_ptr) {
 
 StateValue VaEnd::toSMT(State &s) const {
   auto &data  = s.getVarArgsData();
-  auto &raw_p = s.getWellDefinedPtr(*ptr);
+  expr raw_p  = get_varargs_ptr(s, *ptr);
 
   s.addUB(Pointer(s.getMemory(), raw_p).isBlockAlive());
 
@@ -5043,8 +5059,8 @@ void VaCopy::print(ostream &os) const {
 
 StateValue VaCopy::toSMT(State &s) const {
   auto &data = s.getVarArgsData();
-  auto &dst_raw = s.getWellDefinedPtr(*dst);
-  auto &src_raw = s.getWellDefinedPtr(*src);
+  expr dst_raw = get_varargs_ptr(s, *dst);
+  expr src_raw = get_varargs_ptr(s, *src);
   Pointer dst(s.getMemory(), dst_raw);
   Pointer src(s.getMemory(), src_raw);
 
@@ -5107,7 +5123,7 @@ void VaArg::print(ostream &os) const {
 
 StateValue VaArg::toSMT(State &s) const {
   auto &data  = s.getVarArgsData();
-  auto &raw_p = s.getWellDefinedPtr(*ptr);
+  expr raw_p  = get_varargs_ptr(s, *ptr);
 
   s.addUB(Pointer(s.getMemory(), raw_p).isBlockAlive());
 
@@ -5121,11 +5137,15 @@ StateValue VaArg::toSMT(State &s) const {
     string type = getType().toString();
     string arg_name = "va_arg_" + type;
     string arg_in_name = "va_arg_in_" + type;
+    expr va_val = expr::mkIf(entry.is_va_start,
+                             expr::mkUF(arg_name.c_str(), { entry.next_arg },
+                                        value_kind),
+                             expr::mkUF(arg_in_name.c_str(),
+                                        { ptr, entry.next_arg }, value_kind));
+    if (has_initializes_attr && getType().isPtrType())
+      va_val = Pointer(s.getMemory(), std::move(va_val)).setInitArg(0).release();
     StateValue val = {
-      expr::mkIf(entry.is_va_start,
-                 expr::mkUF(arg_name.c_str(), { entry.next_arg }, value_kind),
-                 expr::mkUF(arg_in_name.c_str(), { ptr, entry.next_arg },
-                            value_kind)),
+      std::move(va_val),
       expr::mkIf(entry.is_va_start,
                  expr::mkUF("va_arg_np", { entry.next_arg }, true),
                  expr::mkUF("va_arg_np_in", { ptr, entry.next_arg }, true))

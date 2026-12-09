@@ -475,13 +475,20 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
 
 
 static expr
-encode_undef_refinement_per_elem(const Type &ty, const StateValue &sva,
+encode_undef_refinement_per_elem(const Memory &src_mem, const Memory &tgt_mem,
+                                 const Type &ty, const StateValue &sva,
                                  expr &&a2, expr &&b, expr &&b2) {
   const auto *aty = ty.getAsAggregateType();
   if (!aty) {
+    expr a_eq = ty.isPtrType()
+      ? Pointer(src_mem, sva.value) == Pointer(src_mem, a2)
+      : sva.value == a2;
     if (config::disallow_ub_exploitation)
-      return sva.non_poison && sva.value != a2;
-    return sva.non_poison && sva.value == a2 && b != b2;
+      return sva.non_poison && !a_eq;
+    expr b_ne = ty.isPtrType()
+      ? Pointer(tgt_mem, b) != Pointer(tgt_mem, b2)
+      : b != b2;
+    return sva.non_poison && a_eq && b_ne;
   }
 
   StateValue sva2{std::move(a2), expr()};
@@ -490,9 +497,10 @@ encode_undef_refinement_per_elem(const Type &ty, const StateValue &sva,
 
   for (unsigned i = 0; i < aty->numElementsConst(); ++i) {
     if (!aty->isPadding(i))
-      result |= encode_undef_refinement_per_elem(aty->getChild(i),
-                  aty->extract(sva, i), aty->extract(sva2, i).value,
-                  aty->extract(svb, i).value, aty->extract(svb2, i).value);
+      result |= encode_undef_refinement_per_elem(src_mem, tgt_mem,
+                  aty->getChild(i), aty->extract(sva, i),
+                  aty->extract(sva2, i).value, aty->extract(svb, i).value,
+                  aty->extract(svb2, i).value);
   }
   return result;
 }
@@ -533,7 +541,9 @@ static expr encode_undef_refinement(const State &src_state,
     return val.val.value.subst(repls);
   };
 
-  return encode_undef_refinement_per_elem(type, a.val, subst(src_state, a),
+  return encode_undef_refinement_per_elem(src_state.getMemory(),
+                                          tgt_state.getMemory(), type, a.val,
+                                          subst(src_state, a),
                                           expr(b.val.value),
                                           subst(tgt_state, b));
 }
@@ -1085,6 +1095,7 @@ static void calculateAndInitConstants(Transform &t) {
   has_indirect_fncalls = false;
   has_ptr_arg = false;
   has_initializes_attr = false;
+  bits_for_init_arg = 0;
   num_sub_byte_bits = 0;
 
   set<string> inaccessiblememonly_fns;
@@ -1127,8 +1138,6 @@ static void calculateAndInitConstants(Transform &t) {
       update_min_vect_sz(i->getType());
       max_access_size
         = max(max_access_size, i->getAttributes().maxAccessSize());
-
-      has_initializes_attr |= !i->getAttributes().initializes.empty();
 
       if (i->hasAttribute(ParamAttrs::Dereferenceable)) {
         does_mem_access = true;
@@ -1297,7 +1306,11 @@ static void calculateAndInitConstants(Transform &t) {
   has_nowrite = has_attr(ParamAttrs::NoWrite);
   has_ptr_arg &= !t.src.getFnAttrs().mem.canAccessAnything() ||
                  !t.tgt.getFnAttrs().mem.canAccessAnything();
-  bits_for_ptrattrs = has_nocapture + has_noread + has_nowrite + has_ptr_arg;
+  unsigned max_init_inputs = Function::assignInitializesIds(t.src, &t.tgt);
+  bits_for_init_arg = max_init_inputs ? bit_width(max_init_inputs) : 0;
+  has_initializes_attr = bits_for_init_arg > 0;
+  bits_for_ptrattrs = has_nocapture + has_noread + has_nowrite + has_ptr_arg +
+                      bits_for_init_arg;
 
   // ceil(log2(maxblks)) + 1 for local bit
   bits_for_bid = max(1u, ilog2_ceil(max(num_locals, num_nonlocals), false))

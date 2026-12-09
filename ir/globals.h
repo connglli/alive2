@@ -33,6 +33,9 @@ extern unsigned bits_poison_per_byte;
 /// Number of bits needed for attributes of pointers (e.g. nocapture).
 extern unsigned bits_for_ptrattrs;
 
+/// Number of bits needed for encoding initializes argument ids
+extern unsigned bits_for_init_arg;
+
 /// Number of bits needed for encoding a memory block id
 extern unsigned bits_for_bid;
 

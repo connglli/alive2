@@ -1403,14 +1403,14 @@ expr Memory::hasStored(const Pointer &p, const expr &bytes) const {
   assert(has_initializes_attr);
 
   unsigned bytes_per_byte = bits_byte / 8;
-  expr bid = p.getShortBid();
+  expr init_arg = p.getInitArg();
   expr offset = p.getShortOffset();
   uint64_t bytes_i;
   if (bytes.isUInt(bytes_i) && (bytes_i / bytes_per_byte) <= 8) {
     expr ret = true;
     for (uint64_t off = 0; off < (bytes_i / bytes_per_byte); ++off) {
       expr off_expr = expr::mkUInt(off, offset);
-      ret &= has_stored_arg.load(bid.concat(offset + off_expr));
+      ret &= has_stored_arg.load(init_arg.concat(offset + off_expr));
     }
     return ret;
   } else {
@@ -1419,44 +1419,75 @@ expr Memory::hasStored(const Pointer &p, const expr &bytes) const {
     expr bytes_div = bytes.zextOrTrunc(offset.bits())
                           .udiv(expr::mkUInt(bytes_per_byte, offset));
     return (var.uge(offset) && var.ult(offset + bytes_div))
-             .implies(has_stored_arg.load(bid.concat(var)));
+             .implies(has_stored_arg.load(init_arg.concat(var)));
   }
 }
 
 void Memory::record_store(const Pointer &p, const expr &bytes) {
   assert(has_initializes_attr);
 
-  auto is_local = p.isLocal();
-  if (is_local.isTrue())
+  expr init_arg = p.getInitArg();
+  if (init_arg.isZero())
     return;
 
+  expr is_init = false;
+  const auto &inputs = state->getInitializesInputs();
+  uint64_t id_val;
+  if (init_arg.isUInt(id_val)) {
+    if (id_val < inputs.size() && inputs[id_val]) {
+      Pointer arg(*this, state->at(*inputs[id_val])->val.value);
+      is_init = p.getBid() == arg.getBid();
+    }
+  } else {
+    for (unsigned id = 1; id < inputs.size(); ++id) {
+      if (!inputs[id])
+        continue;
+      expr match = init_arg == expr::mkUInt(id, Pointer::bitsInitArg());
+      if (match.isFalse())
+        continue;
+      Pointer arg(*this, state->at(*inputs[id])->val.value);
+      is_init |= match && p.getBid() == arg.getBid();
+    }
+  }
+  if (is_init.isFalse())
+    return;
   unsigned bytes_per_byte = bits_byte / 8;
-  expr bid = p.getShortBid();
   expr offset = p.getShortOffset();
+  if (!state->getUndefVars().empty()) {
+    set<expr> uvars;
+    auto &state_uvars = state->getUndefVars();
+    for (auto &var : expr::vars({ &init_arg, &is_init, &offset })) {
+      if (state_uvars.count(var))
+        uvars.emplace(var);
+    }
+    if (!uvars.empty())
+      state->addDomainUndefVars(uvars);
+  }
   uint64_t bytes_i;
   if (bytes.isUInt(bytes_i) && (bytes_i / bytes_per_byte) <= 8) {
     for (uint64_t off = 0; off < (bytes_i / bytes_per_byte); ++off) {
       expr off_expr = expr::mkUInt(off, offset);
       has_stored_arg
-        = expr::mkIf(is_local,
-                     has_stored_arg,
-                     has_stored_arg.store(bid.concat(offset + off_expr), true));
+        = expr::mkIf(is_init,
+                     has_stored_arg.store(init_arg.concat(offset + off_expr),
+                                          true),
+                     has_stored_arg);
     }
   } else {
-    expr var     = expr::mkQVar(0, bid.concat(offset));
-    expr var_bid = var.extract(var.bits()-1, offset.bits());
+    expr var     = expr::mkQVar(0, init_arg.concat(offset));
+    expr var_id  = var.extract(var.bits()-1, offset.bits());
     expr var_off = var.trunc(offset.bits());
 
     expr bytes_div = bytes.zextOrTrunc(offset.bits())
                           .udiv(expr::mkUInt(bytes_per_byte, offset));
     has_stored_arg
-      = expr::mkIf(is_local,
-                   has_stored_arg,
-                   expr::mkLambda(var, "#bid_off",
-                     (bid == var_bid &&
+      = expr::mkIf(is_init,
+                   expr::mkLambda(var, "#init_off",
+                     (init_arg == var_id &&
                       var_off.uge(offset) &&
                       var_off.ult(offset + bytes_div)) ||
-                     has_stored_arg.load(var)));
+                     has_stored_arg.load(var)),
+                   has_stored_arg);
   }
 }
 
@@ -1508,7 +1539,8 @@ expr Memory::mkSubByteZExtStoreCond(const TypedByte &val,
          val2.nonptrValue().lshr(leftover_bits) == 0;
 }
 
-void Memory::mkNonlocalValAxioms(const expr &block) const {
+void Memory::mkNonlocalValAxioms(const expr &block,
+                                 bool is_initial_mem) const {
   expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
   const char *name = "#axoff";
   TypedByte byte(Byte(*this, ::raw_load(block, offset)), DATA_ANY);
@@ -1547,17 +1579,21 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
     } else if (num_inaccessiblememonly_fns) {
       bid_cond = bid.ult(num_nonlocals_src - num_inaccessiblememonly_fns
                                             - has_write_fncall);
-      if (upperbid > num_nonlocals_src)
+      if (upperbid >= num_nonlocals_src)
         bid_cond |= bid.ugt(num_nonlocals_src - 1);
     }
   }
   bid_cond &= bid.ule(upperbid);
 
+  expr ptr_cond = !loadedptr.isLocal(false) &&
+                  !loadedptr.isNocapture(false) &&
+                  bid_cond;
+  if (has_initializes_attr && is_initial_mem)
+    ptr_cond &= loadedptr.getInitArg() == 0;
+
   state->addAxiom(
     expr::mkForAll(1, &offset, &name,
-      byte.isPtr().implies(!loadedptr.isLocal(false) &&
-                           !loadedptr.isNocapture(false) &&
-                           bid_cond)));
+      byte.isPtr().implies(ptr_cond)));
 }
 
 bool Memory::isAsmMode() const {
@@ -1599,7 +1635,7 @@ Memory::Memory(State &state)
 
   // no argument has been written to at entry
   if (has_initializes_attr) {
-    unsigned bits = Pointer::bitsShortBid() + Pointer::bitsShortOffset();
+    unsigned bits = Pointer::bitsInitArg() + Pointer::bitsShortOffset();
     has_stored_arg = expr::mkConstArray(expr::mkUInt(0, bits), false);
   }
 
@@ -1622,15 +1658,25 @@ Memory Memory::dupNoRead() const {
   return ret;
 }
 
+void Memory::mkInitialNonlocalValAxioms() const {
+  if (memory_unused())
+    return;
+  // Non-local blocks cannot initially contain pointers to local blocks,
+  // no-capture pointers, or initializes-tagged argument pointers.
+  for (unsigned i = skip_null(), e = numNonlocals(); i != e; ++i) {
+    mkNonlocalValAxioms(mk_block_val_array(i), true);
+  }
+}
+
 void Memory::mkAxioms(const Memory &tgt) const {
   assert(state->isSource() && !tgt.state->isSource());
   if (memory_unused())
     return;
 
-  // Non-local blocks cannot initially contain pointers to local blocks
-  // and no-capture pointers.
-  for (unsigned i = skip_null(), e = numNonlocals(); i != e; ++i) {
-    mkNonlocalValAxioms(mk_block_val_array(i));
+  mkInitialNonlocalValAxioms();
+  for (unsigned i = max<unsigned>(skip_null(), num_nonlocals_src),
+                e = tgt.numNonlocals(); i != e; ++i) {
+    tgt.mkNonlocalValAxioms(tgt.mk_block_val_array(i), true);
   }
 
   auto skip_bid = [&](unsigned bid) {
@@ -2054,7 +2100,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
   }
 
   for (auto &block : st.non_local_block_val) {
-    mkNonlocalValAxioms(block);
+    mkNonlocalValAxioms(block, false);
   }
 
   return st;
@@ -2952,14 +2998,11 @@ expr Memory::checkInitializes() const {
 
   expr ret = true;
 
-  for (auto &input0 : state->getFn().getInputs()) {
-    auto &input = static_cast<const Input&>(input0);
-    auto &inits = input.getAttributes().initializes;
-    if (inits.empty())
+  for (auto *input : state->getInitializesInputs()) {
+    if (!input)
       continue;
-
-    Pointer arg(*this, (*state)[input].value);
-    for (auto [l, h] : inits) {
+    Pointer arg(*this, state->at(*input)->val.value);
+    for (auto [l, h] : input->getAttributes().initializes) {
       ret &= hasStored(arg + l, expr::mkUInt(h - l, bits_size_t));
     }
   }

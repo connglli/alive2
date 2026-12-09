@@ -120,6 +120,7 @@ public:
 class Input final : public Value {
   std::string smt_name;
   ParamAttrs attrs;
+  unsigned initializes_id = 0;
   std::string getSMTName(unsigned child) const;
   StateValue mkInput(State &s, const Type &ty, unsigned &next_child) const;
 public:
@@ -129,6 +130,8 @@ public:
   void print(std::ostream &os) const override;
   bool hasAttribute(ParamAttrs::Attribute a) const { return attrs.has(a); }
   const ParamAttrs &getAttributes() const { return attrs; }
+  unsigned getInitializesId() const { return initializes_id; }
+  void setInitializesId(unsigned id) { initializes_id = id; }
   void merge(const ParamAttrs &other);
   StateValue toSMT(State &s) const override;
   smt::expr getUndefVar(const Type &ty, unsigned child) const;

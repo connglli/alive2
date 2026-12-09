@@ -186,6 +186,13 @@ unsigned Pointer::zeroBitsShortOffset() {
   return ilog2(bits_byte / 8);
 }
 
+unsigned Pointer::bitsInitArg() {
+  assert(bits_for_ptrattrs == (unsigned)has_nocapture + (unsigned)has_noread +
+                              (unsigned)has_nowrite + (unsigned)has_ptr_arg +
+                              bits_for_init_arg);
+  return bits_for_init_arg;
+}
+
 bool Pointer::hasLocalBit() {
   return (num_locals_src || num_locals_tgt) && num_nonlocals;
 }
@@ -550,23 +557,33 @@ Pointer::isDereferenceable(const expr &bytes0, uint64_t align,
     // If we are loading from an argument and it has the 'initializes'
     // attribute, make sure we have already stored to it before.
     if (!ignore_accessability && !iswrite && has_initializes_attr) {
-      auto &s = m.getState();
-      for (auto &input0 : s.getFn().getInputs()) {
-        auto &input = static_cast<const Input&>(input0);
-        auto &inits = input.getAttributes().initializes;
-        if (inits.empty())
-          continue;
-
-        Pointer arg(m, s[input].value);
-        expr offsets = true;
-        for (auto [l, h] : inits) {
-          offsets &= (p.getOffset().uge((arg + l).getOffset()) &&
-                      p.getOffset().ult((arg + h).getOffset())
-                     ).implies(m.hasStored(p, bytes));
+      expr init_arg = p.getInitArg();
+      if (!init_arg.isZero()) {
+        auto &s = m.getState();
+        const auto &inputs = s.getInitializesInputs();
+        auto check_input = [&](const Input &input, const expr &matches_arg) {
+          Pointer arg(m, s.at(input)->val.value);
+          expr offsets = true;
+          for (auto [l, h] : input.getAttributes().initializes) {
+            offsets &= (p.getOffset().uge((arg + l).getOffset()) &&
+                        p.getOffset().ult((arg + h).getOffset())
+                       ).implies(m.hasStored(p, bytes));
+          }
+          ret &= (matches_arg && p.getBid() == arg.getBid()).implies(offsets);
+        };
+        uint64_t id_val;
+        if (init_arg.isUInt(id_val)) {
+          if (id_val < inputs.size() && inputs[id_val])
+            check_input(*inputs[id_val], true);
+        } else {
+          for (unsigned id = 1; id < inputs.size(); ++id) {
+            if (!inputs[id])
+              continue;
+            expr matches_arg = init_arg == expr::mkUInt(id, bitsInitArg());
+            if (!matches_arg.isFalse())
+              check_input(*inputs[id], matches_arg);
+          }
         }
-        // TODO: isBasedOnArg is not sufficient; we have to store the arg number
-        // in the pointer as we can have 2 args with same initializes attr
-        ret&= (p.isBasedOnArg() && p.getBid() == arg.getBid()).implies(offsets);
       }
     }
     return ret;
@@ -650,7 +667,8 @@ Pointer::isDereferenceable(const expr &bytes0, uint64_t align,
              Pointer(m, std::move(bid),
                      all_same_size
                        ? expr::mkUInt(0, bits_for_offset)
-                       : addr - *std::move(addrs)()) };
+                       : addr - *std::move(addrs)(),
+                     p.getAttrs()) };
   };
 
   DisjointExpr<expr> UB(expr(false)), is_aligned(expr(false)), all_ptrs;
@@ -937,15 +955,38 @@ expr Pointer::isBasedOnArg() const {
                         (unsigned)has_nowrite);
 }
 
+expr Pointer::getInitArg() const {
+  unsigned bits = bitsInitArg();
+  if (!bits)
+    return expr::mkUInt(0, 1);
+  unsigned idx = (unsigned)has_nocapture + (unsigned)has_noread +
+                 (unsigned)has_nowrite + (unsigned)has_ptr_arg;
+  return p.extract(idx + bits - 1, idx);
+}
+
 Pointer Pointer::setAttrs(const ParamAttrs &attr) const {
   return { m, getBid(), getOffset(), getAttrs() | attr_to_bitvec(attr) };
 }
 
 Pointer Pointer::setIsBasedOnArg() const {
+  if (!has_ptr_arg)
+    return *this;
   unsigned idx = (unsigned)has_nocapture + (unsigned)has_noread +
                  (unsigned)has_nowrite;
   auto attrs = getAttrs();
   return { m, getBid(), getOffset(), attrs | expr::mkUInt(1 << idx, attrs) };
+}
+
+Pointer Pointer::setInitArg(unsigned id) const {
+  unsigned bits = bitsInitArg();
+  unsigned idx = (unsigned)has_nocapture + (unsigned)has_noread +
+                 (unsigned)has_nowrite + (unsigned)has_ptr_arg;
+  assert(bits > 0 && idx + bits == bits_for_ptrattrs && id < (1u << bits));
+  expr res = p.extract(totalBits() - 1, idx + bits)
+               .concat(expr::mkUInt(id, bits));
+  if (idx > 0)
+    res = res.concat(p.extract(idx - 1, 0));
+  return { m, std::move(res) };
 }
 
 Pointer Pointer::mkNullPointer(const Memory &m) {
